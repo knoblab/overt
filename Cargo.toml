@@ -1,6 +1,6 @@
 [package]
 name = "overt"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2021"
 authors = ["knoblab", "Contributors"]
 description = "overt — WinDivert packet-level DPI/SNI bypass and DoH protection"
@@ -27,6 +27,7 @@ version = "0.59"
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Networking_WinInet",
     "Win32_Security",
     "Win32_System_Com",

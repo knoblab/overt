@@ -2722,17 +2722,17 @@ fn run_dns_loop(
         if len == 0 || len > buf.len() {
             continue;
         }
-        let orig_pkt = buf[..len].to_vec();
+        let pkt_slice = &buf[..len];
         let orig_addr = addr;
 
-        let Some(udp) = packet::parse_udp_packet(&orig_pkt) else {
+        let Some(udp) = packet::parse_udp_packet(pkt_slice) else {
             let guard = dns_send_guard.lock().unwrap_or_else(|e| e.into_inner());
             if *guard != 0 {
                 unsafe {
                     let mut sent = 0u32;
                     (api.send)(
                         *guard,
-                        orig_pkt.as_ptr() as *const c_void,
+                        pkt_slice.as_ptr() as *const c_void,
                         len as u32,
                         &mut sent,
                         &orig_addr,
@@ -2742,7 +2742,8 @@ fn run_dns_loop(
             continue;
         };
 
-        let qname = packet::extract_dns_qname(&orig_pkt[udp.payload_offset..]);
+        let dns_query_slice = &pkt_slice[udp.payload_offset..];
+        let qname = packet::extract_dns_qname(dns_query_slice);
         let bypass_doh = match qname.as_deref() {
             Some(name) => {
                 resolver::is_local_domain(name) || !cfg.should_desync_host(Some(name))
@@ -2757,11 +2758,43 @@ fn run_dns_loop(
                     let mut sent = 0u32;
                     (api.send)(
                         *guard,
-                        orig_pkt.as_ptr() as *const c_void,
+                        pkt_slice.as_ptr() as *const c_void,
                         len as u32,
                         &mut sent,
                         &orig_addr,
                     );
+                }
+            }
+            continue;
+        }
+
+        // Synchronous DNS cache fast-path (Fresh or SWR Stale) BEFORE semaphore / rt.spawn
+        if let Some(lookup) = resolver::cache_lookup_wire(dns_query_slice) {
+            let (resp_wire, needs_bg_refresh) = match lookup {
+                resolver::CacheLookup::Fresh(w) => (w, false),
+                resolver::CacheLookup::Stale(w) => (w, true),
+            };
+            if let Some(mut resp_pkt) = packet::build_udp_response_packet(pkt_slice, &resp_wire) {
+                let mut resp_addr = orig_addr;
+                resp_addr.set_outbound(false);
+                resp_addr.set_impostor(true);
+                let guard = dns_send_guard.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard != 0 {
+                    send_packet_with_checksum(api, *guard, &mut resp_pkt, &resp_addr);
+                    stats.doh_resolved.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if needs_bg_refresh {
+                if let Ok(permit) = sem.clone().try_acquire_owned() {
+                    let query_vec = dns_query_slice.to_vec();
+                    let stop_clone = stopping.clone();
+                    rt.spawn(async move {
+                        let _permit = permit;
+                        if stop_clone.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        resolver::refresh_doh_cache_bg(query_vec, dns_mode).await;
+                    });
                 }
             }
             continue;
@@ -2775,7 +2808,7 @@ fn run_dns_loop(
                     let mut sent = 0u32;
                     (api.send)(
                         *guard,
-                        orig_pkt.as_ptr() as *const c_void,
+                        pkt_slice.as_ptr() as *const c_void,
                         len as u32,
                         &mut sent,
                         &orig_addr,
@@ -2784,6 +2817,8 @@ fn run_dns_loop(
             }
             continue;
         };
+
+        let orig_pkt = pkt_slice.to_vec();
 
         let guard_clone = dns_send_guard.clone();
         let stats_clone = stats.clone();

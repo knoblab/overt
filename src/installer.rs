@@ -205,7 +205,7 @@ const WINDIVERT_SYS_BYTES: &[u8] = include_bytes!("../vendor/windivert/WinDivert
 const LOGO_ICO_BYTES: &[u8] = include_bytes!("../logo.ico");
 const IBM_PLEX_SANS_TTF: &[u8] = include_bytes!("../vendor/fonts/IBMPlexSans-Regular.ttf");
 
-const APP_VERSION: &str = "1.0.4";
+const APP_VERSION: &str = "1.0.5";
 const TASK_NAME: &str = "overt";
 const UNINSTALL_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\overt";
 const APP_PATHS_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths\overt.exe";
