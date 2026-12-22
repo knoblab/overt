@@ -18,7 +18,7 @@ export default function App() {
   const [route, setRoute] = useState<ViewRoute>('main');
   const [isRunning, setIsRunning] = useState(false);
   const [isTransitioning, setIsTransitioning] = useState(false);
-  const [version, setVersion] = useState('1.0.5');
+  const [version, setVersion] = useState('1.0.6');
   const [settings, setSettings] = useState<AppSettings>(defaultSettings);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
@@ -26,6 +26,9 @@ export default function App() {
   const [updateLabel, setUpdateLabel] = useState('Check');
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
+  const [showUpdatePopup, setShowUpdatePopup] = useState(false);
+  const [popupBusy, setPopupBusy] = useState(false);
+  const [popupError, setPopupError] = useState<string | null>(null);
 
   const updateTimerRef = useRef<number | null>(null);
   const settingsErrTimerRef = useRef<number | null>(null);
@@ -56,6 +59,21 @@ export default function App() {
       }
       if (state.startupError) {
         setErrorMsg(state.startupError);
+      }
+      if (state.settings?.autoCheckUpdate) {
+        appBridge.checkUpdateAuto().then((res) => {
+          if (cancelled) return;
+          if (res.result.status === 'update_available') {
+            setAvailableUpdate(res.result);
+            setUpdateLabel(
+              res.result.latestVersion ? `Update ${res.result.latestVersion}` : 'Update',
+            );
+            if (res.shouldShowPopup) {
+              setPopupError(null);
+              setShowUpdatePopup(true);
+            }
+          }
+        });
       }
     });
 
@@ -181,6 +199,40 @@ export default function App() {
     }
   };
 
+  const handleDismissPopup = () => {
+    if (popupBusy) return;
+    setShowUpdatePopup(false);
+    setPopupError(null);
+    appBridge.dismissUpdatePopup(availableUpdate?.latestVersion);
+  };
+
+  const handleInstallFromPopup = async () => {
+    if (popupBusy || !availableUpdate) return;
+    setPopupBusy(true);
+    setPopupError(null);
+    setUpdateLabel('Downloading...');
+    try {
+      const res = await appBridge.installUpdate(
+        availableUpdate.setupUrl,
+        availableUpdate.setupName,
+        availableUpdate.releaseUrl,
+      );
+      if (res === 'opened_browser') {
+        setPopupBusy(false);
+        setShowUpdatePopup(false);
+        setUpdateLabel('Opened');
+      } else {
+        setUpdateLabel('Launching...');
+      }
+    } catch (e) {
+      setPopupBusy(false);
+      setPopupError(String(e));
+      setUpdateLabel(
+        availableUpdate.latestVersion ? `Update ${availableUpdate.latestVersion}` : 'Update',
+      );
+    }
+  };
+
   const handleCheckUpdate = async () => {
     if (isCheckingUpdate) return;
     if (updateTimerRef.current !== null) {
@@ -262,6 +314,7 @@ export default function App() {
       {route === 'settings' && (
         <SettingsView
           settings={settings}
+          version={version}
           settingsError={settingsError}
           isTestingDns={isTestingDns}
           updateStatusText={updateLabel}
@@ -303,6 +356,55 @@ export default function App() {
           onBack={() => setRoute('settings')}
           onHeaderMouseDown={handleHeaderMouseDown}
         />
+      )}
+
+      {showUpdatePopup && availableUpdate?.status === 'update_available' && (
+        <div className="ov-modal-backdrop" onClick={handleDismissPopup}>
+          <div
+            className="ov-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ov-update-modal-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div id="ov-update-modal-title" className="ov-modal-title">
+              Update available
+            </div>
+            <div className="ov-modal-versions">
+              <span>v{version}</span>
+              <span className="ov-modal-arrow">&rarr;</span>
+              <span className="ov-modal-ver-new">
+                {availableUpdate.latestVersion ?? 'latest'}
+              </span>
+            </div>
+            <div className="ov-modal-desc">
+              A new version of overt is ready to install.
+            </div>
+            {popupError && (
+              <div className="ov-modal-error" title={popupError}>
+                {popupError}
+              </div>
+            )}
+            <div className="ov-modal-actions">
+              <button
+                type="button"
+                className="ov-pill-btn"
+                disabled={popupBusy}
+                onClick={handleDismissPopup}
+              >
+                Later
+              </button>
+              <button
+                type="button"
+                className="ov-pill-btn is-primary"
+                disabled={popupBusy}
+                onClick={handleInstallFromPopup}
+              >
+                {popupBusy ? updateLabel : 'Update now'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

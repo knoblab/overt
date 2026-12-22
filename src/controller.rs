@@ -42,6 +42,7 @@ pub struct AppSettingsDto {
     pub theme: ThemeMode,
     pub ui_scale: UiScaleMode,
     pub debug_logs: bool,
+    pub auto_check_update: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -62,6 +63,7 @@ pub struct SettingsPatch {
     pub theme: Option<ThemeMode>,
     pub ui_scale: Option<UiScaleMode>,
     pub debug_logs: Option<bool>,
+    pub auto_check_update: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -190,6 +192,7 @@ impl Controller {
             theme: self.config.theme,
             ui_scale: self.config.ui_scale,
             debug_logs: self.config.debug_logs,
+            auto_check_update: self.config.auto_check_update,
         }
     }
 
@@ -426,6 +429,9 @@ impl Controller {
         if let Some(debug_logs) = patch.debug_logs {
             self.config.debug_logs = debug_logs;
             set_debug_logs(debug_logs);
+        }
+        if let Some(auto_check_update) = patch.auto_check_update {
+            self.config.auto_check_update = auto_check_update;
         }
         if let Some(launch_at_startup) = patch.launch_at_startup {
             autostart::set_autostart(launch_at_startup).map_err(|e| e.to_string())?;

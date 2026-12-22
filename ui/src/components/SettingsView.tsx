@@ -9,6 +9,7 @@ export type SettingsRoute = 'settings' | 'domain_rules' | 'advanced' | 'diagnost
 
 interface SettingsViewProps {
   settings: AppSettings;
+  version: string;
   settingsError?: string | null;
   isTestingDns?: boolean;
   updateStatusText: string;
@@ -25,6 +26,7 @@ interface SettingsViewProps {
 
 export function SettingsView({
   settings,
+  version,
   settingsError,
   isTestingDns,
   updateStatusText,
@@ -286,8 +288,9 @@ export function SettingsView({
         {/* Group 3: Check Update, Diagnostics & About, Quit overt */}
         <div className="ov-group">
           <div className="ov-row">
-            <span className="ov-row-label">
-              {hasAvailableUpdate ? 'Update Available' : 'Check Update'}
+            <span className="ov-row-label ov-update-label-wrap">
+              <span>{hasAvailableUpdate ? 'Update Available' : 'Check Update'}</span>
+              <span className="ov-version-tag">v{version}</span>
             </span>
             <button
               type="button"
@@ -305,6 +308,19 @@ export function SettingsView({
               onClick={onCheckUpdate}
             >
               {updateStatusText}
+            </button>
+          </div>
+
+          <div className="ov-row">
+            <span className="ov-row-label">Update popup on open</span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.autoCheckUpdate}
+              className={`ov-switch ${settings.autoCheckUpdate ? 'is-on' : ''}`}
+              onClick={() => onPatch({ autoCheckUpdate: !settings.autoCheckUpdate })}
+            >
+              <span className="ov-switch-thumb" />
             </button>
           </div>
 

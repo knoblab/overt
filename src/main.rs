@@ -190,7 +190,7 @@ pub struct InitialState {
     pub startup_error: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCheckResult {
     pub status: String,
@@ -200,9 +200,20 @@ pub struct UpdateCheckResult {
     pub setup_name: Option<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoUpdateCheckResponse {
+    pub result: UpdateCheckResult,
+    pub should_show_popup: bool,
+}
+
+const UPDATE_CACHE_TTL_SECS: u64 = 1800;
+
 pub struct AppState {
     pub controller: Arc<Mutex<Controller>>,
     pub startup_error: Mutex<Option<String>>,
+    pub cached_update: Mutex<Option<(Instant, UpdateCheckResult)>>,
+    pub dismissed_update_tag: Mutex<Option<String>>,
 }
 
 pub struct TrayMenuState {
@@ -713,6 +724,7 @@ fn get_initial_state(state: State<'_, AppState>) -> InitialState {
                 theme: config::ThemeMode::Light,
                 ui_scale: config::UiScaleMode::Auto,
                 debug_logs: false,
+                auto_check_update: true,
             },
         )
     };
@@ -939,8 +951,7 @@ fn download_https_to_file(
     Ok(())
 }
 
-#[tauri::command]
-async fn check_update() -> UpdateCheckResult {
+async fn perform_update_check() -> UpdateCheckResult {
     let current = env!("CARGO_PKG_VERSION");
     match tauri::async_runtime::spawn_blocking(|| fetch_https_body(GITHUB_RELEASES_API_URL)).await {
         Ok(Ok(bytes)) => {
@@ -997,6 +1008,69 @@ async fn check_update() -> UpdateCheckResult {
             setup_url: None,
             setup_name: None,
         },
+    }
+}
+
+#[tauri::command]
+async fn check_update(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
+    let res = perform_update_check().await;
+    if res.status != "error" {
+        if let Ok(mut g) = state.cached_update.lock() {
+            *g = Some((Instant::now(), res.clone()));
+        }
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+async fn check_update_auto(state: State<'_, AppState>) -> Result<AutoUpdateCheckResponse, String> {
+    let cached = state.cached_update.lock().ok().and_then(|g| {
+        g.as_ref().and_then(|(ts, res)| {
+            if ts.elapsed().as_secs() < UPDATE_CACHE_TTL_SECS {
+                Some(res.clone())
+            } else {
+                None
+            }
+        })
+    });
+
+    let result = if let Some(res) = cached {
+        res
+    } else {
+        let res = perform_update_check().await;
+        if res.status != "error" {
+            if let Ok(mut g) = state.cached_update.lock() {
+                *g = Some((Instant::now(), res.clone()));
+            }
+        }
+        res
+    };
+
+    let should_show_popup = if result.status == "update_available" {
+        let dismissed = state
+            .dismissed_update_tag
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let tag_key = result
+            .latest_version
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
+        dismissed.as_deref() != Some(tag_key.as_str())
+    } else {
+        false
+    };
+
+    Ok(AutoUpdateCheckResponse {
+        result,
+        should_show_popup,
+    })
+}
+
+#[tauri::command]
+fn dismiss_update_popup(state: State<'_, AppState>, latest_version: Option<String>) {
+    if let Ok(mut g) = state.dismissed_update_tag.lock() {
+        *g = Some(latest_version.unwrap_or_else(|| "unknown".to_string()));
     }
 }
 
@@ -1125,6 +1199,8 @@ fn main() {
     let app_state = AppState {
         controller: Arc::new(Mutex::new(controller)),
         startup_error: Mutex::new(None),
+        cached_update: Mutex::new(None),
+        dismissed_update_tag: Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -1229,6 +1305,8 @@ fn main() {
             open_github,
             open_support,
             check_update,
+            check_update_auto,
+            dismiss_update_popup,
             install_update,
             quit_app
         ])

@@ -765,3 +765,111 @@ input {
 .ov-support-ext {
   color: var(--ov-text-muted);
 }
+
+/* Version tag & Update popup modal */
+.ov-update-label-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ov-version-tag {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background-color: var(--ov-surface);
+  color: var(--ov-text-muted);
+  font-size: 10px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+@keyframes ovModalIn {
+  from {
+    opacity: 0;
+    transform: scale(0.95) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.ov-modal-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  background-color: rgba(14, 18, 28, 0.42);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.ov-modal-card {
+  width: 100%;
+  max-width: 280px;
+  padding: 16px 16px 14px;
+  border-radius: 10px;
+  background-color: var(--ov-bg);
+  border: 1px solid var(--ov-border);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  animation: ovModalIn 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ov-modal-title {
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  color: var(--ov-text-primary);
+}
+
+.ov-modal-versions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ov-text-secondary);
+}
+
+.ov-modal-arrow {
+  color: var(--ov-text-muted);
+}
+
+.ov-modal-ver-new {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background-color: var(--ov-surface);
+  color: var(--ov-accent);
+  font-weight: 500;
+}
+
+.ov-modal-desc {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ov-text-secondary);
+}
+
+.ov-modal-error {
+  padding: 5px 8px;
+  border-radius: 5px;
+  background-color: var(--ov-danger-bg);
+  color: var(--ov-danger);
+  font-size: 10.5px;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ov-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 4px;
+}

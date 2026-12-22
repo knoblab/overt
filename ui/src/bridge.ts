@@ -26,6 +26,7 @@ export interface AppSettings {
   theme: ThemeMode;
   uiScale: UiScaleMode;
   debugLogs: boolean;
+  autoCheckUpdate: boolean;
 }
 
 export type SettingsPatch = Partial<AppSettings>;
@@ -67,6 +68,11 @@ export interface UpdateCheckResult {
   setupName?: string | null;
 }
 
+export interface AutoUpdateCheckResponse {
+  result: UpdateCheckResult;
+  shouldShowPopup: boolean;
+}
+
 export const defaultSettings: AppSettings = {
   preset: 'standard',
   desyncMode: 'fake_disorder',
@@ -84,6 +90,7 @@ export const defaultSettings: AppSettings = {
   theme: 'light',
   uiScale: 'auto',
   debugLogs: false,
+  autoCheckUpdate: true,
 };
 
 export const appBridge = {
@@ -110,7 +117,7 @@ export const appBridge = {
       console.warn('get_initial_state fallback:', e);
       return {
         isRunning: false,
-        version: '1.0.5',
+        version: '1.0.6',
         settings: defaultSettings,
         startupError: null,
       };
@@ -154,6 +161,25 @@ export const appBridge = {
       return await invoke<UpdateCheckResult>('check_update');
     } catch {
       return { status: 'error', latestVersion: null };
+    }
+  },
+
+  checkUpdateAuto: async (): Promise<AutoUpdateCheckResponse> => {
+    try {
+      return await invoke<AutoUpdateCheckResponse>('check_update_auto');
+    } catch {
+      return {
+        result: { status: 'error', latestVersion: null },
+        shouldShowPopup: false,
+      };
+    }
+  },
+
+  dismissUpdatePopup: async (latestVersion?: string | null): Promise<void> => {
+    try {
+      await invoke('dismiss_update_popup', { latestVersion: latestVersion ?? null });
+    } catch {
+      // ignore dismiss errors
     }
   },
 

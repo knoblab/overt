@@ -128,6 +128,7 @@ pub struct AppConfig {
     pub theme: ThemeMode,
     pub ui_scale: UiScaleMode,
     pub debug_logs: bool,
+    pub auto_check_update: bool,
 }
 
 impl Default for AppConfig {
@@ -148,6 +149,7 @@ impl Default for AppConfig {
             theme: ThemeMode::Light,
             ui_scale: UiScaleMode::Auto,
             debug_logs: false,
+            auto_check_update: true,
         }
     }
 }
@@ -356,5 +358,18 @@ mod tests {
 
         cfg.dns_mode = DnsMode::System;
         assert!(!cfg.effective_engine_config().doh_enabled);
+    }
+
+    #[test]
+    fn test_auto_check_update_default_and_roundtrip() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"preset":"standard"}"#).unwrap();
+        assert!(legacy.auto_check_update);
+
+        let mut cfg = AppConfig::default();
+        assert!(cfg.auto_check_update);
+        cfg.auto_check_update = false;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(!parsed.auto_check_update);
     }
 }
