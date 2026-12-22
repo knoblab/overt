@@ -7,7 +7,7 @@
 
 ---
 
-## Features (`overt 1.0.0`)
+## Features (`overt 1.0.1`)
 
 ### Packet-Level WinDivert Engine
 * **WinDivert 2.2.2 Kernel Driver**: Uses a precision kernel payload filter (`TCP:443` ClientHello `0x16 0x03 ... 0x01` + ML-KEM768 Segment-2 continuation, `TCP:80` HTTP `GET`/`POST`/`HEAD`, and optional `UDP:443` QUIC) with MTU-safe TCP segmentation (`MAX_TCP_SEG_PAYLOAD = 1200`) so bulk HTTPS traffic stays in the kernel at native line speed without modifying system WinINet proxy settings (`ProxyEnable`).

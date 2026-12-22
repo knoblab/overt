@@ -12,7 +12,7 @@ export default function App() {
   const [route, setRoute] = useState<ViewRoute>('main');
   const [isRunning, setIsRunning] = useState(false);
   const [isTransitioning, setIsTransitioning] = useState(false);
-  const [version, setVersion] = useState('1.0.0');
+  const [version, setVersion] = useState('1.0.1');
   const [settings, setSettings] = useState<AppSettings>(defaultSettings);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);

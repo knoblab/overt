@@ -172,7 +172,7 @@ impl AppConfig {
             PresetKind::Standard => EngineConfig {
                 desync_mode: DesyncMode::SniSplit,
                 split_pos: 2,
-                delay_ms: 1,
+                delay_ms: 0,
                 fake_ttl: 0,
                 use_badsum: false,
                 multi_split: true,
@@ -288,7 +288,7 @@ mod tests {
     fn test_preset_effective_configs() {
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.effective_engine_config().desync_mode, DesyncMode::SniSplit);
-        assert_eq!(cfg.effective_engine_config().delay_ms, 1);
+        assert_eq!(cfg.effective_engine_config().delay_ms, 0);
         assert!(cfg.effective_engine_config().multi_split);
         assert!(!cfg.effective_engine_config().use_badsum);
 

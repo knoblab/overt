@@ -24,6 +24,7 @@ use crate::tls;
 
 const WINDIVERT_LAYER_NETWORK: i32 = 0;
 const WINDIVERT_SHUTDOWN_BOTH: i32 = 3;
+const WINDIVERT_FLAG_DROP: u64 = 0x0002;
 const WINDIVERT_PARAM_QUEUE_LENGTH: i32 = 0;
 const WINDIVERT_PARAM_QUEUE_TIME: i32 = 1;
 const WINDIVERT_PARAM_QUEUE_SIZE: i32 = 2;
@@ -227,6 +228,7 @@ pub struct WinDivertEngine {
     stopping: Arc<AtomicBool>,
     tls_send_guard: Arc<Mutex<isize>>,
     dns_send_guard: Arc<Mutex<isize>>,
+    quic_drop_handle: isize,
     threads: Vec<JoinHandle<()>>,
     pub stats: EngineStats,
 }
@@ -250,21 +252,18 @@ impl WinDivertEngine {
         let stopping = Arc::new(AtomicBool::new(false));
         let stats = EngineStats::default();
 
-        // Kernel-level payload filter: TLS ClientHello (0x16 0x03 ... 0x01) + PSH Seg-2 (16..=1200B),
-        // HTTP GET/POST/HEAD on 80, and optionally UDP:443 QUIC. All bulk data stays in kernel!
-        let tls_clause = "(tcp and tcp.DstPort == 443 and ((tcp.PayloadLength >= 6 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01) or (tcp.Psh and tcp.PayloadLength >= 16 and tcp.PayloadLength <= 1200)))";
+        // Kernel-level payload filter:
+        // - TLS ClientHello (0x16 0x03 ... 0x01)
+        // - PSH Seg-2 continuation (16..=1200B, excluding TLS Application Data 0x17 so normal
+        //   HTTPS GET/POST/keep-alive traffic never leaves the kernel)
+        // - HTTP GET/POST/HEAD on port 80
+        // QUIC UDP:443 is dropped purely in-kernel via a separate WINDIVERT_FLAG_DROP handle.
+        let tls_clause = "(tcp and tcp.DstPort == 443 and ((tcp.PayloadLength >= 6 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01) or (tcp.Psh and tcp.PayloadLength >= 16 and tcp.PayloadLength <= 1200 and tcp.Payload[0] != 0x17)))";
         let http_clause = "(tcp and tcp.DstPort == 80 and tcp.PayloadLength >= 16 and ((tcp.Payload[0] == 0x47 and tcp.Payload[1] == 0x45 and tcp.Payload[2] == 0x54 and tcp.Payload[3] == 0x20) or (tcp.Payload[0] == 0x50 and tcp.Payload[1] == 0x4F and tcp.Payload[2] == 0x53 and tcp.Payload[3] == 0x54) or (tcp.Payload[0] == 0x48 and tcp.Payload[1] == 0x45 and tcp.Payload[2] == 0x41 and tcp.Payload[3] == 0x44)))";
-        let tls_filter = if engine_cfg.block_quic {
-            format!(
-                "outbound and !impostor and !loopback and ({} or {} or (udp and udp.DstPort == 443))",
-                tls_clause, http_clause
-            )
-        } else {
-            format!(
-                "outbound and !impostor and !loopback and ({} or {})",
-                tls_clause, http_clause
-            )
-        };
+        let tls_filter = format!(
+            "outbound and !impostor and !loopback and ({} or {})",
+            tls_clause, http_clause
+        );
         let tls_filter_c = CString::new(tls_filter).map_err(|e| e.to_string())?;
 
         let tls_handle = unsafe { (api.open)(tls_filter_c.as_ptr(), WINDIVERT_LAYER_NETWORK, 0, 0) };
@@ -277,6 +276,31 @@ impl WinDivertEngine {
         }
         tune_windivert_queue(api, tls_handle);
 
+        let quic_drop_handle = if engine_cfg.block_quic {
+            let quic_filter_c = CString::new(
+                "outbound and !impostor and !loopback and udp and udp.DstPort == 443",
+            )
+            .map_err(|e| e.to_string())?;
+            let h = unsafe {
+                (api.open)(
+                    quic_filter_c.as_ptr(),
+                    WINDIVERT_LAYER_NETWORK,
+                    2,
+                    WINDIVERT_FLAG_DROP,
+                )
+            };
+            if h == 0 || h == INVALID_HANDLE_VALUE as isize {
+                let err = unsafe { GetLastError() };
+                unsafe {
+                    (api.close)(tls_handle);
+                }
+                return Err(format!("WinDivertOpen (QUIC drop) failed (code {})", err));
+            }
+            h
+        } else {
+            0
+        };
+
         let dns_handle = if engine_cfg.dns_mode != DnsMode::System {
             let dns_filter_c = CString::new(
                 "outbound and !impostor and !loopback and udp and udp.DstPort == 53 and udp.PayloadLength >= 12",
@@ -286,6 +310,9 @@ impl WinDivertEngine {
             if h == 0 || h == INVALID_HANDLE_VALUE as isize {
                 let err = unsafe { GetLastError() };
                 unsafe {
+                    if quic_drop_handle != 0 {
+                        (api.close)(quic_drop_handle);
+                    }
                     (api.close)(tls_handle);
                 }
                 return Err(format!("WinDivertOpen (DNS) failed (code {})", err));
@@ -349,6 +376,7 @@ impl WinDivertEngine {
             stopping,
             tls_send_guard,
             dns_send_guard,
+            quic_drop_handle,
             threads,
             stats,
         })
@@ -379,6 +407,13 @@ impl WinDivertEngine {
                     (api.shutdown)(dns_h, WINDIVERT_SHUTDOWN_BOTH);
                 }
             }
+            let quic_h = self.quic_drop_handle;
+            self.quic_drop_handle = 0;
+            if quic_h != 0 {
+                unsafe {
+                    (api.shutdown)(quic_h, WINDIVERT_SHUTDOWN_BOTH);
+                }
+            }
             for jh in self.threads.drain(..) {
                 let _ = jh.join();
             }
@@ -390,6 +425,11 @@ impl WinDivertEngine {
             if dns_h != 0 {
                 unsafe {
                     (api.close)(dns_h);
+                }
+            }
+            if quic_h != 0 {
+                unsafe {
+                    (api.close)(quic_h);
                 }
             }
         }
