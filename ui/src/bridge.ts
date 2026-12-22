@@ -60,6 +60,9 @@ export interface DiagnosticsInfo {
 export interface UpdateCheckResult {
   status: 'up_to_date' | 'update_available' | 'error';
   latestVersion?: string | null;
+  releaseUrl?: string | null;
+  setupUrl?: string | null;
+  setupName?: string | null;
 }
 
 export const defaultSettings: AppSettings = {
@@ -105,7 +108,7 @@ export const appBridge = {
       console.warn('get_initial_state fallback:', e);
       return {
         isRunning: false,
-        version: '1.0.0',
+        version: '1.0.2',
         settings: defaultSettings,
         startupError: null,
       };
@@ -146,6 +149,18 @@ export const appBridge = {
     } catch {
       return { status: 'error', latestVersion: null };
     }
+  },
+
+  installUpdate: async (
+    setupUrl?: string | null,
+    setupName?: string | null,
+    releaseUrl?: string | null,
+  ): Promise<string> => {
+    return await invoke<string>('install_update', {
+      setupUrl: setupUrl ?? null,
+      setupName: setupName ?? null,
+      releaseUrl: releaseUrl ?? null,
+    });
   },
 
   quitApp: async () => {

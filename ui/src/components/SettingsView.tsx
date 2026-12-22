@@ -12,6 +12,7 @@ interface SettingsViewProps {
   settingsError?: string | null;
   isTestingDns?: boolean;
   updateStatusText: string;
+  hasAvailableUpdate?: boolean;
   isCheckingUpdate: boolean;
   onPatch: (patch: SettingsPatch) => void;
   onNavigate: (route: SettingsRoute) => void;
@@ -27,6 +28,7 @@ export function SettingsView({
   settingsError,
   isTestingDns,
   updateStatusText,
+  hasAvailableUpdate,
   isCheckingUpdate,
   onPatch,
   onNavigate,
@@ -284,10 +286,21 @@ export function SettingsView({
         {/* Group 3: Check Update, Diagnostics & About, Quit overt */}
         <div className="ov-group">
           <div className="ov-row">
-            <span className="ov-row-label">Check Update</span>
+            <span className="ov-row-label">
+              {hasAvailableUpdate ? 'Update Available' : 'Check Update'}
+            </span>
             <button
               type="button"
               className="ov-pill-btn"
+              style={
+                hasAvailableUpdate
+                  ? {
+                      background: 'var(--ov-accent)',
+                      color: '#fff',
+                      borderColor: 'var(--ov-accent)',
+                    }
+                  : undefined
+              }
               disabled={isCheckingUpdate}
               onClick={onCheckUpdate}
             >

@@ -195,6 +195,9 @@ pub struct InitialState {
 pub struct UpdateCheckResult {
     pub status: String,
     pub latest_version: Option<String>,
+    pub release_url: Option<String>,
+    pub setup_url: Option<String>,
+    pub setup_name: Option<String>,
 }
 
 pub struct AppState {
@@ -258,8 +261,38 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
     }
 }
 
-fn find_latest_overt_release(releases: &[serde_json::Value]) -> Option<(String, String)> {
-    let mut best: Option<((u32, u32, u32), String, String)> = None;
+#[derive(Debug, Clone)]
+struct OvertReleaseInfo {
+    tag: String,
+    html_url: String,
+    setup_url: Option<String>,
+    setup_name: Option<String>,
+}
+
+fn find_setup_asset(rel: &serde_json::Value) -> (Option<String>, Option<String>) {
+    let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) else {
+        return (None, None);
+    };
+    for asset in assets {
+        let Some(name) = asset.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".exe") || !lower.contains("setup") {
+            continue;
+        }
+        let Some(url) = asset.get("browser_download_url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if url.starts_with("https://github.com/knoblab/overt/releases/download/") {
+            return (Some(url.to_string()), Some(name.to_string()));
+        }
+    }
+    (None, None)
+}
+
+fn find_latest_overt_release(releases: &[serde_json::Value]) -> Option<OvertReleaseInfo> {
+    let mut best: Option<((u32, u32, u32), OvertReleaseInfo)> = None;
     for rel in releases {
         if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false)
             || rel
@@ -282,6 +315,7 @@ fn find_latest_overt_release(releases: &[serde_json::Value]) -> Option<(String, 
             .and_then(|v| v.as_str())
             .unwrap_or(GITHUB_RELEASES_URL)
             .to_string();
+        let (setup_url, setup_name) = find_setup_asset(rel);
         let display = tag
             .trim()
             .strip_prefix("overt-")
@@ -290,13 +324,21 @@ fn find_latest_overt_release(releases: &[serde_json::Value]) -> Option<(String, 
             .to_string();
         if best
             .as_ref()
-            .map(|(best_sv, _, _)| semver > *best_sv)
+            .map(|(best_sv, _)| semver > *best_sv)
             .unwrap_or(true)
         {
-            best = Some((semver, display, url));
+            best = Some((
+                semver,
+                OvertReleaseInfo {
+                    tag: display,
+                    html_url: url,
+                    setup_url,
+                    setup_name,
+                },
+            ));
         }
     }
-    best.map(|(_, tag, url)| (tag, url))
+    best.map(|(_, info)| info)
 }
 
 unsafe fn query_monitor_dpi(hmon: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> u32 {
@@ -765,6 +807,131 @@ fn quit_app(app: AppHandle) {
     app.exit(0);
 }
 
+fn download_https_to_file(
+    url: &str,
+    dest: &std::path::Path,
+    max_bytes: usize,
+) -> Result<(), String> {
+    use std::io::Write;
+    use windows_sys::Win32::Networking::WinInet::{
+        InternetCloseHandle, InternetOpenUrlW, InternetOpenW, InternetReadFile, InternetSetOptionW,
+        INTERNET_FLAG_RELOAD, INTERNET_FLAG_SECURE, INTERNET_OPEN_TYPE_PRECONFIG,
+        INTERNET_OPTION_CONNECT_TIMEOUT, INTERNET_OPTION_RECEIVE_TIMEOUT,
+    };
+
+    if !url.starts_with("https://github.com/knoblab/overt/releases/download/") {
+        return Err("Invalid update URL".to_string());
+    }
+
+    let agent_w: Vec<u16> = format!("overt/{}\0", env!("CARGO_PKG_VERSION"))
+        .encode_utf16()
+        .collect();
+    let url_w: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let headers_w: Vec<u16> = "Accept: application/octet-stream\r\n"
+        .encode_utf16()
+        .collect();
+
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    unsafe {
+        let h_internet = InternetOpenW(
+            agent_w.as_ptr(),
+            INTERNET_OPEN_TYPE_PRECONFIG,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        );
+        if h_internet.is_null() {
+            return Err("InternetOpenW failed".to_string());
+        }
+
+        let mut connect_ms: u32 = 10_000;
+        let mut recv_ms: u32 = 60_000;
+        let _ = InternetSetOptionW(
+            h_internet,
+            INTERNET_OPTION_CONNECT_TIMEOUT,
+            &mut connect_ms as *mut u32 as *mut core::ffi::c_void,
+            4,
+        );
+        let _ = InternetSetOptionW(
+            h_internet,
+            INTERNET_OPTION_RECEIVE_TIMEOUT,
+            &mut recv_ms as *mut u32 as *mut core::ffi::c_void,
+            4,
+        );
+
+        let h_url = InternetOpenUrlW(
+            h_internet,
+            url_w.as_ptr(),
+            headers_w.as_ptr(),
+            headers_w.len() as u32,
+            INTERNET_FLAG_RELOAD | INTERNET_FLAG_SECURE,
+            0,
+        );
+        if h_url.is_null() {
+            InternetCloseHandle(h_internet);
+            return Err("Download connection failed".to_string());
+        }
+
+        let mut file = match std::fs::File::create(dest) {
+            Ok(f) => f,
+            Err(e) => {
+                InternetCloseHandle(h_url);
+                InternetCloseHandle(h_internet);
+                return Err(format!("Failed to create installer file: {}", e));
+            }
+        };
+
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut bytes_read: u32 = 0;
+        let mut total: usize = 0;
+        let mut first_two = [0u8; 2];
+
+        loop {
+            let ok = InternetReadFile(
+                h_url,
+                chunk.as_mut_ptr() as *mut core::ffi::c_void,
+                chunk.len() as u32,
+                &mut bytes_read,
+            );
+            if ok == 0 || bytes_read == 0 {
+                break;
+            }
+            let n = bytes_read as usize;
+            if total == 0 && n >= 2 {
+                first_two = [chunk[0], chunk[1]];
+            }
+            total += n;
+            if total > max_bytes {
+                drop(file);
+                let _ = std::fs::remove_file(dest);
+                InternetCloseHandle(h_url);
+                InternetCloseHandle(h_internet);
+                return Err("Installer exceeds maximum allowed size".to_string());
+            }
+            if let Err(e) = file.write_all(&chunk[..n]) {
+                drop(file);
+                let _ = std::fs::remove_file(dest);
+                InternetCloseHandle(h_url);
+                InternetCloseHandle(h_internet);
+                return Err(format!("Failed to write installer: {}", e));
+            }
+        }
+
+        InternetCloseHandle(h_url);
+        InternetCloseHandle(h_internet);
+
+        if total < 1024 * 64 || &first_two != b"MZ" {
+            let _ = std::fs::remove_file(dest);
+            return Err("Downloaded file is not a valid installer executable".to_string());
+        }
+    }
+
+    Ok(())
+}
+
 #[tauri::command]
 async fn check_update() -> UpdateCheckResult {
     let current = env!("CARGO_PKG_VERSION");
@@ -772,41 +939,117 @@ async fn check_update() -> UpdateCheckResult {
         Ok(Ok(bytes)) => {
             if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 if let Some(releases) = json.as_array() {
-                    if let Some((tag, url)) = find_latest_overt_release(releases) {
-                        if is_newer_version(&tag, current) {
-                            shell_open(&url);
+                    if let Some(info) = find_latest_overt_release(releases) {
+                        if is_newer_version(&info.tag, current) {
                             return UpdateCheckResult {
                                 status: "update_available".to_string(),
-                                latest_version: Some(tag),
+                                latest_version: Some(info.tag),
+                                release_url: Some(info.html_url),
+                                setup_url: info.setup_url,
+                                setup_name: info.setup_name,
                             };
                         }
                         return UpdateCheckResult {
                             status: "up_to_date".to_string(),
-                            latest_version: Some(tag),
+                            latest_version: Some(info.tag),
+                            release_url: Some(info.html_url),
+                            setup_url: None,
+                            setup_name: None,
                         };
                     }
                     return UpdateCheckResult {
                         status: "up_to_date".to_string(),
                         latest_version: None,
+                        release_url: None,
+                        setup_url: None,
+                        setup_name: None,
                     };
                 }
                 if json.get("message").and_then(|v| v.as_str()) == Some("Not Found") {
                     return UpdateCheckResult {
                         status: "up_to_date".to_string(),
                         latest_version: None,
+                        release_url: None,
+                        setup_url: None,
+                        setup_name: None,
                     };
                 }
             }
             UpdateCheckResult {
                 status: "error".to_string(),
                 latest_version: None,
+                release_url: None,
+                setup_url: None,
+                setup_name: None,
             }
         }
         _ => UpdateCheckResult {
             status: "error".to_string(),
             latest_version: None,
+            release_url: None,
+            setup_url: None,
+            setup_name: None,
         },
     }
+}
+
+#[tauri::command]
+async fn install_update(
+    app: AppHandle,
+    setup_url: Option<String>,
+    setup_name: Option<String>,
+    release_url: Option<String>,
+) -> Result<String, String> {
+    let Some(url) = setup_url.filter(|u| !u.is_empty()) else {
+        let fallback = release_url.unwrap_or_else(|| GITHUB_RELEASES_URL.to_string());
+        shell_open(&fallback);
+        return Ok("opened_browser".to_string());
+    };
+
+    let raw_name = setup_name.unwrap_or_else(|| "overt-setup-update.exe".to_string());
+    let safe_name: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let file_name = if safe_name.to_ascii_lowercase().ends_with(".exe") {
+        safe_name
+    } else {
+        "overt-setup-update.exe".to_string()
+    };
+
+    let dest = std::env::temp_dir().join("overt-update").join(file_name);
+    let dest_clone = dest.clone();
+    let url_clone = url.clone();
+
+    let dl_res = tauri::async_runtime::spawn_blocking(move || {
+        download_https_to_file(&url_clone, &dest_clone, 100 * 1024 * 1024)
+    })
+    .await
+    .map_err(|e| format!("Download task error: {}", e))?;
+
+    if let Err(err) = dl_res {
+        add_log(&format!("Update download failed: {}", err));
+        return Err(err);
+    }
+
+    let dest_str = dest.to_string_lossy().to_string();
+    add_log(&format!("Launching update installer: {}", dest_str));
+    shell_open(&dest_str);
+
+    // Give IPC a brief moment to respond before exiting so Setup can overwrite overt.exe cleanly
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        app_clone.exit(0);
+    });
+
+    Ok("launched".to_string())
 }
 
 unsafe extern "system" fn headless_ctrl_handler(_ctrl_type: u32) -> i32 {
@@ -977,6 +1220,7 @@ fn main() {
             open_github,
             open_support,
             check_update,
+            install_update,
             quit_app
         ])
         .build(tauri::generate_context!())
@@ -1155,14 +1399,32 @@ mod tests {
     fn test_find_latest_overt_release_parses_semver_and_prefixed_tags() {
         let releases = vec![
             serde_json::json!({ "tag_name": "nightly", "html_url": "https://example.com/nightly" }),
-            serde_json::json!({ "tag_name": "overt-v1.0.1", "html_url": "https://example.com/101" }),
-            serde_json::json!({ "tag_name": "v1.1.0", "html_url": "https://example.com/110" }),
+            serde_json::json!({
+                "tag_name": "overt-v1.0.1",
+                "html_url": "https://example.com/101",
+                "assets": [
+                    { "name": "overt.Setup.1.0.1.exe", "browser_download_url": "https://github.com/knoblab/overt/releases/download/overt-v1.0.1/overt.Setup.1.0.1.exe" }
+                ]
+            }),
+            serde_json::json!({
+                "tag_name": "v1.1.0",
+                "html_url": "https://example.com/110",
+                "assets": [
+                    { "name": "overt.Portable.1.1.0.zip", "browser_download_url": "https://github.com/knoblab/overt/releases/download/v1.1.0/overt.Portable.1.1.0.zip" },
+                    { "name": "overt.Setup.1.1.0.exe", "browser_download_url": "https://github.com/knoblab/overt/releases/download/v1.1.0/overt.Setup.1.1.0.exe" }
+                ]
+            }),
             serde_json::json!({ "tag_name": "v2.0.0-draft", "draft": true, "html_url": "https://example.com/draft" }),
             serde_json::json!({ "tag_name": "overt-v2.0.0-beta", "prerelease": true, "html_url": "https://example.com/beta" }),
         ];
         let found = find_latest_overt_release(&releases).expect("should find overt release");
-        assert_eq!(found.0, "v1.1.0");
-        assert_eq!(found.1, "https://example.com/110");
+        assert_eq!(found.tag, "v1.1.0");
+        assert_eq!(found.html_url, "https://example.com/110");
+        assert_eq!(found.setup_name.as_deref(), Some("overt.Setup.1.1.0.exe"));
+        assert_eq!(
+            found.setup_url.as_deref(),
+            Some("https://github.com/knoblab/overt/releases/download/v1.1.0/overt.Setup.1.1.0.exe")
+        );
 
         let only_non_semver = vec![serde_json::json!({ "tag_name": "nightly", "html_url": "https://example.com/nightly" })];
         assert!(find_latest_overt_release(&only_non_semver).is_none());

@@ -1,5 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { appBridge, AppSettings, defaultSettings, SettingsPatch } from './bridge';
+import {
+  appBridge,
+  AppSettings,
+  defaultSettings,
+  SettingsPatch,
+  UpdateCheckResult,
+} from './bridge';
 import { MainView } from './components/MainView';
 import { SettingsRoute, SettingsView } from './components/SettingsView';
 import { DomainRulesView } from './components/DomainRulesView';
@@ -12,13 +18,14 @@ export default function App() {
   const [route, setRoute] = useState<ViewRoute>('main');
   const [isRunning, setIsRunning] = useState(false);
   const [isTransitioning, setIsTransitioning] = useState(false);
-  const [version, setVersion] = useState('1.0.1');
+  const [version, setVersion] = useState('1.0.2');
   const [settings, setSettings] = useState<AppSettings>(defaultSettings);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [isTestingDns, setIsTestingDns] = useState(false);
   const [updateLabel, setUpdateLabel] = useState('Check');
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
 
   const updateTimerRef = useRef<number | null>(null);
   const settingsErrTimerRef = useRef<number | null>(null);
@@ -176,28 +183,65 @@ export default function App() {
 
   const handleCheckUpdate = async () => {
     if (isCheckingUpdate) return;
-    setIsCheckingUpdate(true);
-    setUpdateLabel('Checking...');
     if (updateTimerRef.current !== null) {
       window.clearTimeout(updateTimerRef.current);
       updateTimerRef.current = null;
     }
 
+    // If an update was already found, clicking the button downloads & launches Setup directly
+    if (availableUpdate && availableUpdate.status === 'update_available') {
+      setIsCheckingUpdate(true);
+      setUpdateLabel('Downloading...');
+      try {
+        const res = await appBridge.installUpdate(
+          availableUpdate.setupUrl,
+          availableUpdate.setupName,
+          availableUpdate.releaseUrl,
+        );
+        if (res === 'opened_browser') {
+          setUpdateLabel('Opened');
+          setIsCheckingUpdate(false);
+        } else {
+          setUpdateLabel('Launching...');
+        }
+      } catch (e) {
+        setIsCheckingUpdate(false);
+        setUpdateLabel('Failed');
+        setSettingsError(String(e));
+        updateTimerRef.current = window.setTimeout(() => {
+          setUpdateLabel(
+            availableUpdate.latestVersion ? `Update ${availableUpdate.latestVersion}` : 'Update',
+          );
+          updateTimerRef.current = null;
+        }, 2500);
+      }
+      return;
+    }
+
+    setIsCheckingUpdate(true);
+    setUpdateLabel('Checking...');
     try {
       const res = await appBridge.checkUpdate();
       if (res.status === 'up_to_date') {
+        setAvailableUpdate(null);
         setUpdateLabel('Up to date');
+        updateTimerRef.current = window.setTimeout(() => {
+          setUpdateLabel('Check');
+          updateTimerRef.current = null;
+        }, 2500);
       } else if (res.status === 'update_available') {
-        setUpdateLabel(res.latestVersion ? `New ${res.latestVersion}` : 'Update opened');
+        setAvailableUpdate(res);
+        setUpdateLabel(res.latestVersion ? `Update ${res.latestVersion}` : 'Update');
       } else {
+        setAvailableUpdate(null);
         setUpdateLabel('Failed');
+        updateTimerRef.current = window.setTimeout(() => {
+          setUpdateLabel('Check');
+          updateTimerRef.current = null;
+        }, 2500);
       }
     } finally {
       setIsCheckingUpdate(false);
-      updateTimerRef.current = window.setTimeout(() => {
-        setUpdateLabel('Check');
-        updateTimerRef.current = null;
-      }, 2500);
     }
   };
 
@@ -221,6 +265,7 @@ export default function App() {
           settingsError={settingsError}
           isTestingDns={isTestingDns}
           updateStatusText={updateLabel}
+          hasAvailableUpdate={availableUpdate?.status === 'update_available'}
           isCheckingUpdate={isCheckingUpdate}
           onPatch={handlePatchSettings}
           onNavigate={(r) => setRoute(r)}
