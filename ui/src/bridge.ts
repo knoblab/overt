@@ -53,6 +53,8 @@ export interface DiagnosticsInfo {
   packetsDesynced: number;
   quicBlocked: number;
   dohResolved: number;
+  autoFragDomains: number;
+  autoFragIps: number;
   debugLogs: boolean;
   dataDir: string;
 }
@@ -108,7 +110,7 @@ export const appBridge = {
       console.warn('get_initial_state fallback:', e);
       return {
         isRunning: false,
-        version: '1.0.3',
+        version: '1.0.4',
         settings: defaultSettings,
         startupError: null,
       };
@@ -133,6 +135,10 @@ export const appBridge = {
 
   resetSystemProxy: async () => {
     await invoke('reset_system_proxy');
+  },
+
+  resetAutoFrag: async () => {
+    await invoke('reset_auto_frag');
   },
 
   openGithub: async () => {

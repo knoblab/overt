@@ -21,6 +21,7 @@ export function DiagnosticsView({
 }: DiagnosticsViewProps) {
   const [diag, setDiag] = useState<DiagnosticsInfo | null>(null);
   const [proxyResetText, setProxyResetText] = useState('Reset Proxy');
+  const [autoFragResetText, setAutoFragResetText] = useState('Reset');
   const symbolSrc = settings.theme === 'dark' ? symbolDark : symbolLight;
 
   useEffect(() => {
@@ -34,7 +35,7 @@ export function DiagnosticsView({
         .catch(() => {});
     };
     load();
-    const id = window.setInterval(load, 1500);
+    const id = window.setInterval(load, 3000);
     return () => {
       active = false;
       window.clearInterval(id);
@@ -58,6 +59,18 @@ export function DiagnosticsView({
       window.setTimeout(() => setProxyResetText('Reset Proxy'), 1800);
     } catch {
       setProxyResetText('Failed');
+    }
+  };
+
+  const handleResetAutoFrag = async () => {
+    try {
+      await appBridge.resetAutoFrag();
+      setAutoFragResetText('Cleared');
+      const d = await appBridge.getDiagnostics();
+      setDiag(d);
+      window.setTimeout(() => setAutoFragResetText('Reset'), 1800);
+    } catch {
+      setAutoFragResetText('Failed');
     }
   };
 
@@ -102,6 +115,18 @@ export function DiagnosticsView({
             <span className="ov-stat-k">DoH Resolved</span>
             <span className="ov-stat-v">{diag ? diag.dohResolved : 0}</span>
           </div>
+        </div>
+
+        <div className="ov-row">
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+            <span className="ov-row-label">Auto-Frag Learned</span>
+            <span className="ov-sub-subtitle">
+              {diag ? `${diag.autoFragDomains} domains · ${diag.autoFragIps} IPs` : '0 domains · 0 IPs'}
+            </span>
+          </div>
+          <button type="button" className="ov-pill-btn" onClick={handleResetAutoFrag}>
+            {autoFragResetText}
+          </button>
         </div>
 
         <div className="ov-row">

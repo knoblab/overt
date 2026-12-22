@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
-use tokio::runtime::Runtime;
+use tokio::runtime::{Handle as TokioHandle, Runtime};
 
 use crate::autostart;
 use crate::config::{
@@ -77,6 +77,8 @@ pub struct DiagnosticsDto {
     pub packets_desynced: u64,
     pub quic_blocked: u64,
     pub doh_resolved: u64,
+    pub auto_frag_domains: usize,
+    pub auto_frag_ips: usize,
     pub debug_logs: bool,
     pub data_dir: String,
 }
@@ -84,30 +86,46 @@ pub struct DiagnosticsDto {
 pub struct Controller {
     config: AppConfig,
     is_running: Arc<AtomicBool>,
-    runtime: Runtime,
+    runtime_handle: TokioHandle,
+    _owned_runtime: Option<Runtime>,
     engine: Option<WinDivertEngine>,
     last_stats: EngineStats,
     app_handle: Option<AppHandle>,
 }
 
 impl Controller {
-    pub fn new(config: AppConfig) -> Self {
+    /// GUI mode constructor: reuses Tauri's Tokio runtime handle instead of spawning
+    /// a duplicate multi-threaded Tokio worker pool.
+    pub fn new_with_handle(config: AppConfig, runtime_handle: TokioHandle) -> Self {
         set_debug_logs(config.debug_logs);
-
-        let worker_threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 4))
-            .unwrap_or(2);
-
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .worker_threads(worker_threads)
-            .build()
-            .expect("Tokio runtime creation failed");
 
         Self {
             config,
             is_running: Arc::new(AtomicBool::new(false)),
-            runtime: rt,
+            runtime_handle,
+            _owned_runtime: None,
+            engine: None,
+            last_stats: EngineStats::default(),
+            app_handle: None,
+        }
+    }
+
+    /// Headless CLI constructor: owns a minimal single-worker Tokio runtime.
+    pub fn new_headless(config: AppConfig) -> Self {
+        set_debug_logs(config.debug_logs);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(1)
+            .build()
+            .expect("Tokio runtime creation failed");
+        let handle = rt.handle().clone();
+
+        Self {
+            config,
+            is_running: Arc::new(AtomicBool::new(false)),
+            runtime_handle: handle,
+            _owned_runtime: Some(rt),
             engine: None,
             last_stats: EngineStats::default(),
             app_handle: None,
@@ -182,6 +200,11 @@ impl Controller {
             .as_ref()
             .map(|e| &e.stats)
             .unwrap_or(&self.last_stats);
+        let (auto_frag_domains, auto_frag_ips) = self
+            .engine
+            .as_ref()
+            .map(|e| e.auto_frag_counts())
+            .unwrap_or_else(crate::windivert::query_persisted_auto_frag_counts);
         DiagnosticsDto {
             version: env!("CARGO_PKG_VERSION").to_string(),
             is_running: self.is_running(),
@@ -193,14 +216,25 @@ impl Controller {
             packets_desynced: stats.packets_desynced.load(Ordering::Relaxed),
             quic_blocked: stats.quic_blocked.load(Ordering::Relaxed),
             doh_resolved: stats.doh_resolved.load(Ordering::Relaxed),
+            auto_frag_domains,
+            auto_frag_ips,
             debug_logs: self.config.debug_logs,
             data_dir: get_app_dir().to_string_lossy().to_string(),
         }
     }
 
+    pub fn reset_auto_frag(&self) {
+        if let Some(ref engine) = self.engine {
+            engine.reset_auto_frag();
+        } else {
+            crate::windivert::clear_persisted_auto_frag();
+        }
+        add_log("Cleared learned Auto-Frag entries.");
+    }
+
     fn trigger_auto_dns_benchmark(&self) {
         let app_opt = self.app_handle.clone();
-        self.runtime.spawn(async move {
+        self.runtime_handle.spawn(async move {
             let summary = resolver::benchmark_auto_dns().await;
             if let Some(ref s) = summary {
                 add_log(&format!("[dns] Auto benchmark selected {}", s));
@@ -230,7 +264,7 @@ impl Controller {
         }
 
         add_log("Starting WinDivert protection engine...");
-        let engine = WinDivertEngine::start(&self.config, self.runtime.handle().clone())?;
+        let engine = WinDivertEngine::start(&self.config, self.runtime_handle.clone())?;
         self.last_stats = engine.stats.clone();
         self.engine = Some(engine);
         self.is_running.store(true, Ordering::SeqCst);
@@ -242,7 +276,7 @@ impl Controller {
             self.config.effective_engine_config().block_quic
         ));
         if self.config.effective_engine_config().doh_enabled {
-            self.runtime.spawn_blocking(|| {
+            self.runtime_handle.spawn_blocking(|| {
                 use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let _ = std::process::Command::new("ipconfig")

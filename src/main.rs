@@ -793,6 +793,13 @@ fn reset_system_proxy() -> Result<(), String> {
 }
 
 #[tauri::command]
+fn reset_auto_frag(state: State<'_, AppState>) {
+    if let Ok(ctrl) = state.controller.lock() {
+        ctrl.reset_auto_frag();
+    }
+}
+
+#[tauri::command]
 fn open_github() {
     shell_open(GITHUB_REPO_URL);
 }
@@ -1067,7 +1074,7 @@ fn run_headless(config: AppConfig) {
         "overt {} headless mode (Ctrl+C to stop)",
         env!("CARGO_PKG_VERSION")
     );
-    let mut ctrl = Controller::new(config);
+    let mut ctrl = Controller::new_headless(config);
     match ctrl.start_service() {
         Ok(()) => {
             println!("WinDivert protection active.");
@@ -1113,7 +1120,8 @@ fn main() {
 
     let initial_debug_logs = config.debug_logs;
     let enable_on_launch = config.enable_on_launch;
-    let controller = Controller::new(config);
+    let rt_handle = tauri::async_runtime::handle().inner().clone();
+    let controller = Controller::new_with_handle(config, rt_handle);
     let app_state = AppState {
         controller: Arc::new(Mutex::new(controller)),
         startup_error: Mutex::new(None),
@@ -1217,6 +1225,7 @@ fn main() {
             open_log_file,
             open_data_dir,
             reset_system_proxy,
+            reset_auto_frag,
             open_github,
             open_support,
             check_update,

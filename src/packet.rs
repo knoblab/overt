@@ -15,6 +15,7 @@ pub struct ParsedTcp {
     pub src_port: u16,
     pub dst_port: u16,
     pub seq: u32,
+    pub ack: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +87,7 @@ pub fn parse_tcp_packet(pkt: &[u8]) -> Option<ParsedTcp> {
     let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
     let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
     let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+    let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
 
     Some(ParsedTcp {
         is_ipv6,
@@ -97,6 +99,7 @@ pub fn parse_tcp_packet(pkt: &[u8]) -> Option<ParsedTcp> {
         src_port,
         dst_port,
         seq,
+        ack,
     })
 }
 
@@ -292,15 +295,68 @@ pub fn corrupt_tcp_checksum(pkt: &mut [u8]) -> bool {
     true
 }
 
-/// Shift TCP sequence number by `delta` (bytes) in-place.
-pub fn adjust_tcp_seq(pkt: &mut [u8], parsed: &ParsedTcp, delta: i32) {
-    let seq_off = parsed.ip_hdr_len + 4;
-    let new_seq = parsed.seq.wrapping_add(delta as u32);
-    pkt[seq_off..seq_off + 4].copy_from_slice(&new_seq.to_be_bytes());
+#[inline]
+fn ones_comp_add16(a: u16, b: u16) -> u16 {
+    let s = (a as u32) + (b as u32);
+    ((s & 0xFFFF) + (s >> 16)) as u16
 }
 
-/// Shift TCP acknowledgement number by `delta` (bytes) in-place.
-pub fn adjust_tcp_ack(pkt: &mut [u8], parsed: &ParsedTcp, delta: i32) {
+#[inline]
+fn update_tcp_csum_u32(pkt: &mut [u8], ip_hdr_len: usize, old_val: u32, new_val: u32) {
+    let csum_off = ip_hdr_len + 16;
+    if csum_off + 2 > pkt.len() {
+        return;
+    }
+    let hc = u16::from_be_bytes([pkt[csum_off], pkt[csum_off + 1]]);
+    let old_hi = (old_val >> 16) as u16;
+    let old_lo = (old_val & 0xFFFF) as u16;
+    let new_hi = (new_val >> 16) as u16;
+    let new_lo = (new_val & 0xFFFF) as u16;
+    let mut inv = !hc;
+    inv = ones_comp_add16(inv, !old_hi);
+    inv = ones_comp_add16(inv, new_hi);
+    inv = ones_comp_add16(inv, !old_lo);
+    inv = ones_comp_add16(inv, new_lo);
+    let new_csum = !inv;
+    pkt[csum_off..csum_off + 2].copy_from_slice(&new_csum.to_be_bytes());
+}
+
+#[inline]
+pub fn tcp_checksum_value(pkt: &[u8], parsed: &ParsedTcp) -> u16 {
+    let csum_off = parsed.ip_hdr_len + 16;
+    if csum_off + 2 > pkt.len() {
+        return 0;
+    }
+    u16::from_be_bytes([pkt[csum_off], pkt[csum_off + 1]])
+}
+
+/// Shift TCP sequence number by `delta` (bytes) in-place, optionally updating TCP checksum via RFC 1624.
+#[inline]
+pub fn adjust_tcp_seq_incremental(
+    pkt: &mut [u8],
+    parsed: &ParsedTcp,
+    delta: i32,
+    update_csum: bool,
+) {
+    let seq_off = parsed.ip_hdr_len + 4;
+    if seq_off + 4 > pkt.len() {
+        return;
+    }
+    let new_seq = parsed.seq.wrapping_add(delta as u32);
+    pkt[seq_off..seq_off + 4].copy_from_slice(&new_seq.to_be_bytes());
+    if update_csum {
+        update_tcp_csum_u32(pkt, parsed.ip_hdr_len, parsed.seq, new_seq);
+    }
+}
+
+/// Shift TCP acknowledgement number by `delta` (bytes) in-place, optionally updating TCP checksum via RFC 1624.
+#[inline]
+pub fn adjust_tcp_ack_incremental(
+    pkt: &mut [u8],
+    parsed: &ParsedTcp,
+    delta: i32,
+    update_csum: bool,
+) {
     let ack_off = parsed.ip_hdr_len + 8;
     if ack_off + 4 > pkt.len() {
         return;
@@ -313,15 +369,15 @@ pub fn adjust_tcp_ack(pkt: &mut [u8], parsed: &ParsedTcp, delta: i32) {
     ]);
     let new_ack = orig_ack.wrapping_add(delta as u32);
     pkt[ack_off..ack_off + 4].copy_from_slice(&new_ack.to_be_bytes());
+    if update_csum {
+        update_tcp_csum_u32(pkt, parsed.ip_hdr_len, orig_ack, new_ack);
+    }
 }
 
 /// Fragment a TLS ClientHello record (`0x16 0x03 ...`) into two valid TLS Handshake records.
 ///
-/// Works for both single-segment ClientHellos (cutting inside SNI when `sni_cut` is available)
-/// and multi-segment ML-KEM768 ClientHellos (cutting after the first `5` bytes of the handshake
-/// body; the second record header declares `orig_rec_len - cut` so Segment-2 continues seamlessly).
-///
-/// Returns `(segments, seq_delta)` where `seq_delta` is always `+5` bytes for the inserted header.
+/// Always preserves every ClientHello handshake byte verbatim (protecting TLS 1.2/1.3 `Finished`
+/// `Transcript-Hash`) and emits two valid TLS records with `seq_delta = +5`.
 pub fn build_tls_record_frag_packets(pkt: &[u8], cut_hint: Option<usize>) -> Option<(Vec<Vec<u8>>, i32)> {
     let parsed = parse_tcp_packet(pkt)?;
     let payload = &pkt[parsed.payload_offset..];
@@ -362,6 +418,7 @@ pub fn build_tls_record_frag_packets(pkt: &[u8], cut_hint: Option<usize>) -> Opt
     stream.push(ver2);
     stream.extend_from_slice(&(rec2_len as u16).to_be_bytes());
     stream.extend_from_slice(&body[cut..]);
+    let seq_delta = 5i32;
 
     // Packetize into TCP segments respecting MAX_TCP_SEG_PAYLOAD (LSO safety).
     // Always place the first TCP boundary right after Record 1 so DPI boxes see two distinct
@@ -421,7 +478,7 @@ pub fn build_tls_record_frag_packets(pkt: &[u8], cut_hint: Option<usize>) -> Opt
         segments.push(seg);
     }
 
-    Some((segments, 5))
+    Some((segments, seq_delta))
 }
 
 pub fn split_tcp_packet_multi(pkt: &[u8], cuts: &[usize]) -> Option<Vec<Vec<u8>>> {
@@ -975,5 +1032,85 @@ mod tests {
         assert_eq!(u16::from_be_bytes([a[3], a[4]]), 5);
         assert_eq!(u16::from_be_bytes([b[3], b[4]]), 0x0600 - 5);
         assert_eq!(a.len() + b.len(), mlkem_seg1.len() + 5);
+    }
+
+    fn ref_tcp_checksum(pkt: &[u8], parsed: &ParsedTcp) -> u16 {
+        let tcp_seg = &pkt[parsed.ip_hdr_len..];
+        let mut sum: u32 = 0;
+        if parsed.is_ipv6 {
+            for i in (8..40).step_by(2) {
+                sum += u16::from_be_bytes([pkt[i], pkt[i + 1]]) as u32;
+            }
+            sum += (tcp_seg.len() as u32) & 0xFFFF;
+            sum += 6u32;
+        } else {
+            for i in (12..20).step_by(2) {
+                sum += u16::from_be_bytes([pkt[i], pkt[i + 1]]) as u32;
+            }
+            sum += 6u32;
+            sum += tcp_seg.len() as u32;
+        }
+        let mut i = 0;
+        while i + 1 < tcp_seg.len() {
+            if i != 16 {
+                sum += u16::from_be_bytes([tcp_seg[i], tcp_seg[i + 1]]) as u32;
+            }
+            i += 2;
+        }
+        if i < tcp_seg.len() {
+            sum += (tcp_seg[i] as u32) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    #[test]
+    fn test_incremental_tcp_checksum_ipv4_and_ipv6() {
+        // IPv4 wrap-around seq +5 and ack -5
+        let mut pkt4 = vec![0u8; 45];
+        pkt4[0] = 0x45;
+        pkt4[2..4].copy_from_slice(&45u16.to_be_bytes());
+        pkt4[9] = 6;
+        pkt4[12..16].copy_from_slice(&[192, 168, 1, 10]);
+        pkt4[16..20].copy_from_slice(&[3, 168, 178, 15]);
+        pkt4[20..22].copy_from_slice(&50000u16.to_be_bytes());
+        pkt4[22..24].copy_from_slice(&443u16.to_be_bytes());
+        pkt4[24..28].copy_from_slice(&0xFFFF_FFFDu32.to_be_bytes());
+        pkt4[28..32].copy_from_slice(&0x0000_0002u32.to_be_bytes());
+        pkt4[32] = 0x50;
+        pkt4[33] = 0x10;
+        pkt4[40..45].copy_from_slice(b"hello");
+        let parsed4 = parse_tcp_packet(&pkt4).unwrap();
+        let c0 = ref_tcp_checksum(&pkt4, &parsed4);
+        pkt4[36..38].copy_from_slice(&c0.to_be_bytes());
+
+        adjust_tcp_seq_incremental(&mut pkt4, &parsed4, 5, true);
+        let parsed4_after = parse_tcp_packet(&pkt4).unwrap();
+        assert_eq!(parsed4_after.seq, 2);
+        assert_eq!(tcp_checksum_value(&pkt4, &parsed4_after), ref_tcp_checksum(&pkt4, &parsed4_after));
+
+        adjust_tcp_ack_incremental(&mut pkt4, &parsed4_after, -5, true);
+        assert_eq!(tcp_checksum_value(&pkt4, &parsed4_after), ref_tcp_checksum(&pkt4, &parsed4_after));
+
+        // IPv6
+        let mut pkt6 = vec![0u8; 64];
+        pkt6[0] = 0x60;
+        pkt6[4..6].copy_from_slice(&24u16.to_be_bytes());
+        pkt6[6] = 6;
+        pkt6[8..24].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        pkt6[24..40].copy_from_slice(&[0x26, 0x06, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        pkt6[44..48].copy_from_slice(&123456u32.to_be_bytes());
+        pkt6[48..52].copy_from_slice(&654321u32.to_be_bytes());
+        pkt6[52] = 0x50;
+        pkt6[53] = 0x10;
+        pkt6[60..64].copy_from_slice(b"test");
+        let parsed6 = parse_tcp_packet(&pkt6).unwrap();
+        let c6 = ref_tcp_checksum(&pkt6, &parsed6);
+        pkt6[56..58].copy_from_slice(&c6.to_be_bytes());
+
+        adjust_tcp_ack_incremental(&mut pkt6, &parsed6, -5, true);
+        assert_eq!(tcp_checksum_value(&pkt6, &parsed6), ref_tcp_checksum(&pkt6, &parsed6));
     }
 }

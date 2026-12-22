@@ -104,6 +104,7 @@ pub struct EngineConfig {
     pub fake_ttl: u8,
     pub use_badsum: bool,
     pub multi_split: bool,
+    pub auto_tls_frag: bool,
     pub block_quic: bool,
     pub dns_mode: DnsMode,
     pub doh_enabled: bool,
@@ -177,17 +178,19 @@ impl AppConfig {
                 fake_ttl: 0,
                 use_badsum: false,
                 multi_split: true,
+                auto_tls_frag: true,
                 block_quic: true,
                 dns_mode: self.dns_mode,
                 doh_enabled,
             },
             PresetKind::Restricted => EngineConfig {
-                desync_mode: DesyncMode::TlsRecordFrag,
+                desync_mode: DesyncMode::FakeDisorder,
                 split_pos: 2,
                 delay_ms: 0,
                 fake_ttl: 0,
-                use_badsum: false,
-                multi_split: false,
+                use_badsum: true,
+                multi_split: true,
+                auto_tls_frag: true,
                 block_quic: true,
                 dns_mode: self.dns_mode,
                 doh_enabled,
@@ -202,6 +205,7 @@ impl AppConfig {
                     use_badsum: matches!(self.desync_mode, DesyncMode::FakeDisorder)
                         || fake_ttl == 0,
                     multi_split: false,
+                    auto_tls_frag: false,
                     block_quic: self.block_quic,
                     dns_mode: self.dns_mode,
                     doh_enabled,
@@ -291,12 +295,14 @@ mod tests {
         assert_eq!(cfg.effective_engine_config().desync_mode, DesyncMode::SniSplit);
         assert_eq!(cfg.effective_engine_config().delay_ms, 0);
         assert!(cfg.effective_engine_config().multi_split);
+        assert!(cfg.effective_engine_config().auto_tls_frag);
         assert!(!cfg.effective_engine_config().use_badsum);
 
         cfg.preset = PresetKind::Restricted;
-        assert_eq!(cfg.effective_engine_config().desync_mode, DesyncMode::TlsRecordFrag);
-        assert!(!cfg.effective_engine_config().multi_split);
-        assert!(!cfg.effective_engine_config().use_badsum);
+        assert_eq!(cfg.effective_engine_config().desync_mode, DesyncMode::FakeDisorder);
+        assert!(cfg.effective_engine_config().multi_split);
+        assert!(cfg.effective_engine_config().auto_tls_frag);
+        assert!(cfg.effective_engine_config().use_badsum);
 
         cfg.preset = PresetKind::Custom;
         cfg.desync_mode = DesyncMode::FakeSplit;
