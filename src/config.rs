@@ -28,6 +28,7 @@ pub enum DesyncMode {
     HeaderSplit,
     Disorder,
     FakeSplit,
+    TlsRecordFrag,
 }
 
 impl Default for DesyncMode {
@@ -181,12 +182,12 @@ impl AppConfig {
                 doh_enabled,
             },
             PresetKind::Restricted => EngineConfig {
-                desync_mode: DesyncMode::FakeDisorder,
+                desync_mode: DesyncMode::TlsRecordFrag,
                 split_pos: 2,
                 delay_ms: 0,
                 fake_ttl: 0,
-                use_badsum: true,
-                multi_split: true,
+                use_badsum: false,
+                multi_split: false,
                 block_quic: true,
                 dns_mode: self.dns_mode,
                 doh_enabled,
@@ -293,9 +294,9 @@ mod tests {
         assert!(!cfg.effective_engine_config().use_badsum);
 
         cfg.preset = PresetKind::Restricted;
-        assert_eq!(cfg.effective_engine_config().desync_mode, DesyncMode::FakeDisorder);
-        assert!(cfg.effective_engine_config().multi_split);
-        assert!(cfg.effective_engine_config().use_badsum);
+        assert_eq!(cfg.effective_engine_config().desync_mode, DesyncMode::TlsRecordFrag);
+        assert!(!cfg.effective_engine_config().multi_split);
+        assert!(!cfg.effective_engine_config().use_badsum);
 
         cfg.preset = PresetKind::Custom;
         cfg.desync_mode = DesyncMode::FakeSplit;

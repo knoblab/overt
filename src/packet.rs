@@ -292,6 +292,138 @@ pub fn corrupt_tcp_checksum(pkt: &mut [u8]) -> bool {
     true
 }
 
+/// Shift TCP sequence number by `delta` (bytes) in-place.
+pub fn adjust_tcp_seq(pkt: &mut [u8], parsed: &ParsedTcp, delta: i32) {
+    let seq_off = parsed.ip_hdr_len + 4;
+    let new_seq = parsed.seq.wrapping_add(delta as u32);
+    pkt[seq_off..seq_off + 4].copy_from_slice(&new_seq.to_be_bytes());
+}
+
+/// Shift TCP acknowledgement number by `delta` (bytes) in-place.
+pub fn adjust_tcp_ack(pkt: &mut [u8], parsed: &ParsedTcp, delta: i32) {
+    let ack_off = parsed.ip_hdr_len + 8;
+    if ack_off + 4 > pkt.len() {
+        return;
+    }
+    let orig_ack = u32::from_be_bytes([
+        pkt[ack_off],
+        pkt[ack_off + 1],
+        pkt[ack_off + 2],
+        pkt[ack_off + 3],
+    ]);
+    let new_ack = orig_ack.wrapping_add(delta as u32);
+    pkt[ack_off..ack_off + 4].copy_from_slice(&new_ack.to_be_bytes());
+}
+
+/// Fragment a TLS ClientHello record (`0x16 0x03 ...`) into two valid TLS Handshake records.
+///
+/// Works for both single-segment ClientHellos (cutting inside SNI when `sni_cut` is available)
+/// and multi-segment ML-KEM768 ClientHellos (cutting after the first `5` bytes of the handshake
+/// body; the second record header declares `orig_rec_len - cut` so Segment-2 continues seamlessly).
+///
+/// Returns `(segments, seq_delta)` where `seq_delta` is always `+5` bytes for the inserted header.
+pub fn build_tls_record_frag_packets(pkt: &[u8], cut_hint: Option<usize>) -> Option<(Vec<Vec<u8>>, i32)> {
+    let parsed = parse_tcp_packet(pkt)?;
+    let payload = &pkt[parsed.payload_offset..];
+    if payload.len() < 11 || !tls::is_client_hello(payload) {
+        return None;
+    }
+
+    let ver1 = payload[1];
+    let ver2 = payload[2];
+    let orig_rec_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
+    let body = &payload[5..];
+    if orig_rec_len < 6 || body.len() < 6 {
+        return None;
+    }
+
+    // Choose cut point inside the TLS record body (1..body.len()).
+    // Prefer SNI midpoint when it lies inside this segment; otherwise cut at byte 5.
+    let cut = match cut_hint {
+        Some(c) if c > 5 && c < payload.len() && (c - 5) < orig_rec_len => c - 5,
+        _ => 5.min(body.len() - 1).min(orig_rec_len - 1),
+    };
+    if cut == 0 || cut >= orig_rec_len || cut > body.len() {
+        return None;
+    }
+
+    let rec1_len = cut;
+    let rec2_len = orig_rec_len - cut;
+    let mut stream = Vec::with_capacity(payload.len() + 5);
+    // Record 1 header + first fragment
+    stream.push(0x16);
+    stream.push(ver1);
+    stream.push(ver2);
+    stream.extend_from_slice(&(rec1_len as u16).to_be_bytes());
+    stream.extend_from_slice(&body[..cut]);
+    // Record 2 header + remaining fragment (may continue in TCP Segment-2)
+    stream.push(0x16);
+    stream.push(ver1);
+    stream.push(ver2);
+    stream.extend_from_slice(&(rec2_len as u16).to_be_bytes());
+    stream.extend_from_slice(&body[cut..]);
+
+    // Packetize into TCP segments respecting MAX_TCP_SEG_PAYLOAD (LSO safety).
+    // Always place the first TCP boundary right after Record 1 so DPI boxes see two distinct
+    // TLS record packets back-to-back.
+    let rec1_wire_len = 5 + rec1_len;
+    let mut bounds = Vec::with_capacity(4);
+    bounds.push(0usize);
+    let mut cur = 0usize;
+    while rec1_wire_len - cur > MAX_TCP_SEG_PAYLOAD {
+        cur += MAX_TCP_SEG_PAYLOAD;
+        bounds.push(cur);
+    }
+    if rec1_wire_len < stream.len() {
+        bounds.push(rec1_wire_len);
+        cur = rec1_wire_len;
+    }
+    while stream.len() - cur > MAX_TCP_SEG_PAYLOAD {
+        cur += MAX_TCP_SEG_PAYLOAD;
+        bounds.push(cur);
+    }
+    bounds.push(stream.len());
+
+    let hdr_len = parsed.payload_offset;
+    let total_segs = bounds.len() - 1;
+    let flags_off = parsed.ip_hdr_len + 13;
+    let orig_flags = pkt[flags_off];
+    let tcp_seq_off = parsed.ip_hdr_len + 4;
+
+    let mut segments = Vec::with_capacity(total_segs);
+    for (idx, win) in bounds.windows(2).enumerate() {
+        let start = win[0];
+        let end = win[1];
+        let chunk = &stream[start..end];
+        let mut seg = Vec::with_capacity(hdr_len + chunk.len());
+        seg.extend_from_slice(&pkt[..hdr_len]);
+        seg.extend_from_slice(chunk);
+
+        if parsed.is_ipv6 {
+            let plen = (parsed.tcp_hdr_len + chunk.len()) as u16;
+            seg[4..6].copy_from_slice(&plen.to_be_bytes());
+        } else {
+            let tot = seg.len() as u16;
+            seg[2..4].copy_from_slice(&tot.to_be_bytes());
+            let id = u16::from_be_bytes([seg[4], seg[5]]).wrapping_add(idx as u16);
+            seg[4..6].copy_from_slice(&id.to_be_bytes());
+        }
+
+        // Only the final segment retains PSH
+        if idx + 1 < total_segs {
+            seg[flags_off] = orig_flags & !0x08;
+        } else {
+            seg[flags_off] = orig_flags;
+        }
+
+        let seq = parsed.seq.wrapping_add(start as u32);
+        seg[tcp_seq_off..tcp_seq_off + 4].copy_from_slice(&seq.to_be_bytes());
+        segments.push(seg);
+    }
+
+    Some((segments, 5))
+}
+
 pub fn split_tcp_packet_multi(pkt: &[u8], cuts: &[usize]) -> Option<Vec<Vec<u8>>> {
     let parsed = parse_tcp_packet(pkt)?;
     let payload_len = pkt.len().checked_sub(parsed.payload_offset)?;
@@ -777,5 +909,71 @@ mod tests {
             expected_seq = expected_seq.wrapping_add((seg.len() - 40) as u32);
         }
         assert_eq!(reassembled, orig_payload);
+    }
+
+    #[test]
+    fn test_tls_record_frag_single_and_multi_segment() {
+        // 1. Single-segment ClientHello with SNI cut
+        let mut ch = vec![0x16, 0x03, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x03];
+        ch.extend_from_slice(&[0xaa; 32]);
+        let body_len = ch.len() - 5;
+        ch[3..5].copy_from_slice(&(body_len as u16).to_be_bytes());
+        let mut pkt = vec![0u8; 40 + ch.len()];
+        pkt[0] = 0x45;
+        let tot = pkt.len() as u16;
+        pkt[2..4].copy_from_slice(&tot.to_be_bytes());
+        pkt[9] = 6;
+        pkt[24..28].copy_from_slice(&100u32.to_be_bytes());
+        pkt[32] = 0x50;
+        pkt[33] = 0x18;
+        pkt[40..].copy_from_slice(&ch);
+
+        let (segs, delta) =
+            build_tls_record_frag_packets(&pkt, Some(20)).expect("should fragment");
+        assert_eq!(delta, 5);
+        assert_eq!(segs.len(), 2);
+        // Verify seq progression and two valid TLS handshake record headers
+        let r1 = &segs[0][40..];
+        let r2 = &segs[1][40..];
+        assert_eq!(&r1[0..3], &[0x16, 0x03, 0x01]);
+        assert_eq!(&r2[0..3], &[0x16, 0x03, 0x01]);
+        let l1 = u16::from_be_bytes([r1[3], r1[4]]) as usize;
+        let l2 = u16::from_be_bytes([r2[3], r2[4]]) as usize;
+        assert_eq!(l1 + l2, body_len);
+        assert_eq!(l1, 15);
+        assert_eq!(r1.len(), 5 + l1);
+        assert_eq!(r2.len(), 5 + l2);
+        let seq1 = u32::from_be_bytes([segs[0][24], segs[0][25], segs[0][26], segs[0][27]]);
+        let seq2 = u32::from_be_bytes([segs[1][24], segs[1][25], segs[1][26], segs[1][27]]);
+        assert_eq!(seq1, 100);
+        assert_eq!(seq2, 100 + r1.len() as u32);
+        // Reassembled body equals original body verbatim
+        let mut reassembled = Vec::new();
+        reassembled.extend_from_slice(&r1[5..]);
+        reassembled.extend_from_slice(&r2[5..]);
+        assert_eq!(reassembled, &ch[5..]);
+
+        // 2. Multi-segment ML-KEM768 ClientHello where orig_rec_len > segment payload
+        let mut mlkem_seg1 = vec![0x16, 0x03, 0x01, 0x06, 0x00, 0x01, 0x00, 0x05, 0xfc];
+        mlkem_seg1.extend_from_slice(&[0xbb; 100]);
+        let mut pkt2 = vec![0u8; 40 + mlkem_seg1.len()];
+        pkt2[0] = 0x45;
+        let tot2 = pkt2.len() as u16;
+        pkt2[2..4].copy_from_slice(&tot2.to_be_bytes());
+        pkt2[9] = 6;
+        pkt2[24..28].copy_from_slice(&500u32.to_be_bytes());
+        pkt2[32] = 0x50;
+        pkt2[33] = 0x10;
+        pkt2[40..].copy_from_slice(&mlkem_seg1);
+
+        let (segs2, delta2) =
+            build_tls_record_frag_packets(&pkt2, None).expect("should fragment truncated CH");
+        assert_eq!(delta2, 5);
+        assert_eq!(segs2.len(), 2);
+        let a = &segs2[0][40..];
+        let b = &segs2[1][40..];
+        assert_eq!(u16::from_be_bytes([a[3], a[4]]), 5);
+        assert_eq!(u16::from_be_bytes([b[3], b[4]]), 0x0600 - 5);
+        assert_eq!(a.len() + b.len(), mlkem_seg1.len() + 5);
     }
 }

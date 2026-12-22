@@ -1,6 +1,6 @@
 [package]
 name = "overt"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 authors = ["knoblab", "Contributors"]
 description = "overt — WinDivert packet-level DPI/SNI bypass and DoH protection"

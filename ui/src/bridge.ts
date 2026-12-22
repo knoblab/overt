@@ -108,7 +108,7 @@ export const appBridge = {
       console.warn('get_initial_state fallback:', e);
       return {
         isRunning: false,
-        version: '1.0.2',
+        version: '1.0.3',
         settings: defaultSettings,
         startupError: null,
       };

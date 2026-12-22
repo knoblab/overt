@@ -1,8 +1,9 @@
 //! Dynamic WinDivert 2.2.2 FFI, SCM driver status inspection, and packet engine
 
+use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -224,10 +225,107 @@ pub struct EngineStats {
     pub doh_resolved: Arc<AtomicU64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FlowKey {
+    client_port: u16,
+    server_port: u16,
+    server_ip_hash: u64,
+}
+
+#[derive(Clone, Copy)]
+struct FlowSeqEntry {
+    delta: i32,
+    last_seen: Instant,
+}
+
+struct FlowSeqTable {
+    count: AtomicUsize,
+    map: Mutex<HashMap<FlowKey, FlowSeqEntry>>,
+}
+
+impl FlowSeqTable {
+    fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            map: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn hash_ip_v4(ip: [u8; 4]) -> u64 {
+        u32::from_be_bytes(ip) as u64
+    }
+
+    fn hash_ip_v6(ip: [u8; 16]) -> u64 {
+        let lo = u64::from_be_bytes([ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7]]);
+        let hi = u64::from_be_bytes([ip[8], ip[9], ip[10], ip[11], ip[12], ip[13], ip[14], ip[15]]);
+        lo ^ hi.rotate_left(13)
+    }
+
+    fn key_outbound(tcp: &packet::ParsedTcp) -> FlowKey {
+        let server_ip_hash = if let Some(v4) = tcp.dst_ip_v4 {
+            Self::hash_ip_v4(v4)
+        } else if let Some(v6) = tcp.dst_ip_v6 {
+            Self::hash_ip_v6(v6)
+        } else {
+            0
+        };
+        FlowKey {
+            client_port: tcp.src_port,
+            server_port: tcp.dst_port,
+            server_ip_hash,
+        }
+    }
+
+    fn key_inbound(pkt: &[u8], tcp: &packet::ParsedTcp) -> FlowKey {
+        let server_ip_hash = if tcp.is_ipv6 && pkt.len() >= 24 {
+            let mut v6 = [0u8; 16];
+            v6.copy_from_slice(&pkt[8..24]);
+            Self::hash_ip_v6(v6)
+        } else if !tcp.is_ipv6 && pkt.len() >= 16 {
+            Self::hash_ip_v4([pkt[12], pkt[13], pkt[14], pkt[15]])
+        } else {
+            0
+        };
+        FlowKey {
+            client_port: tcp.dst_port,
+            server_port: tcp.src_port,
+            server_ip_hash,
+        }
+    }
+
+    fn insert(&self, key: FlowKey, delta: i32) {
+        let now = Instant::now();
+        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() > 2048 {
+            g.retain(|_, v| now.duration_since(v.last_seen) < Duration::from_secs(60));
+        }
+        g.insert(key, FlowSeqEntry { delta, last_seen: now });
+        self.count.store(g.len(), Ordering::Relaxed);
+    }
+
+    fn get_and_touch(&self, key: FlowKey) -> Option<i32> {
+        if self.count.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(entry) = g.get_mut(&key) {
+            if now.duration_since(entry.last_seen) < Duration::from_secs(120) {
+                entry.last_seen = now;
+                return Some(entry.delta);
+            }
+            g.remove(&key);
+            self.count.store(g.len(), Ordering::Relaxed);
+        }
+        None
+    }
+}
+
 pub struct WinDivertEngine {
     stopping: Arc<AtomicBool>,
     tls_send_guard: Arc<Mutex<isize>>,
     dns_send_guard: Arc<Mutex<isize>>,
+    inbound_handle: isize,
     quic_drop_handle: isize,
     threads: Vec<JoinHandle<()>>,
     pub stats: EngineStats,
@@ -252,14 +350,21 @@ impl WinDivertEngine {
         let stopping = Arc::new(AtomicBool::new(false));
         let stats = EngineStats::default();
 
+        let use_tls_rec_frag = engine_cfg.desync_mode == DesyncMode::TlsRecordFrag;
+        let flow_table = Arc::new(FlowSeqTable::new());
+
         // Kernel-level payload filter:
-        // - TLS ClientHello (0x16 0x03 ... 0x01)
-        // - PSH Seg-2 continuation (16..=1200B, excluding TLS Application Data 0x17 so normal
-        //   HTTPS GET/POST/keep-alive traffic never leaves the kernel)
-        // - HTTP GET/POST/HEAD on port 80
+        // - In TlsRecordFrag mode, we also track outbound TCP:443 flows so seq += 5 is applied to
+        //   every subsequent packet in a fragmented flow.
+        // - In all other modes (e.g. Standard), only TLS ClientHello, non-0x17 PSH Seg-2, and
+        //   HTTP GET/POST/HEAD leave the kernel.
         // QUIC UDP:443 is dropped purely in-kernel via a separate WINDIVERT_FLAG_DROP handle.
-        let tls_clause = "(tcp and tcp.DstPort == 443 and ((tcp.PayloadLength >= 6 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01) or (tcp.Psh and tcp.PayloadLength >= 16 and tcp.PayloadLength <= 1200 and tcp.Payload[0] != 0x17)))";
         let http_clause = "(tcp and tcp.DstPort == 80 and tcp.PayloadLength >= 16 and ((tcp.Payload[0] == 0x47 and tcp.Payload[1] == 0x45 and tcp.Payload[2] == 0x54 and tcp.Payload[3] == 0x20) or (tcp.Payload[0] == 0x50 and tcp.Payload[1] == 0x4F and tcp.Payload[2] == 0x53 and tcp.Payload[3] == 0x54) or (tcp.Payload[0] == 0x48 and tcp.Payload[1] == 0x45 and tcp.Payload[2] == 0x41 and tcp.Payload[3] == 0x44)))";
+        let tls_clause = if use_tls_rec_frag {
+            "(tcp and tcp.DstPort == 443)"
+        } else {
+            "(tcp and tcp.DstPort == 443 and ((tcp.PayloadLength >= 6 and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01) or (tcp.Psh and tcp.PayloadLength >= 16 and tcp.PayloadLength <= 1200 and tcp.Payload[0] != 0x17)))"
+        };
         let tls_filter = format!(
             "outbound and !impostor and !loopback and ({} or {})",
             tls_clause, http_clause
@@ -275,6 +380,25 @@ impl WinDivertEngine {
             ));
         }
         tune_windivert_queue(api, tls_handle);
+
+        let inbound_handle = if use_tls_rec_frag {
+            let in_filter_c = CString::new(
+                "inbound and !impostor and !loopback and tcp and tcp.SrcPort == 443",
+            )
+            .map_err(|e| e.to_string())?;
+            let h = unsafe { (api.open)(in_filter_c.as_ptr(), WINDIVERT_LAYER_NETWORK, 3, 0) };
+            if h == 0 || h == INVALID_HANDLE_VALUE as isize {
+                let err = unsafe { GetLastError() };
+                unsafe {
+                    (api.close)(tls_handle);
+                }
+                return Err(format!("WinDivertOpen (inbound ACK) failed (code {})", err));
+            }
+            tune_windivert_queue(api, h);
+            h
+        } else {
+            0
+        };
 
         let quic_drop_handle = if engine_cfg.block_quic {
             let quic_filter_c = CString::new(
@@ -292,6 +416,9 @@ impl WinDivertEngine {
             if h == 0 || h == INVALID_HANDLE_VALUE as isize {
                 let err = unsafe { GetLastError() };
                 unsafe {
+                    if inbound_handle != 0 {
+                        (api.close)(inbound_handle);
+                    }
                     (api.close)(tls_handle);
                 }
                 return Err(format!("WinDivertOpen (QUIC drop) failed (code {})", err));
@@ -313,6 +440,9 @@ impl WinDivertEngine {
                     if quic_drop_handle != 0 {
                         (api.close)(quic_drop_handle);
                     }
+                    if inbound_handle != 0 {
+                        (api.close)(inbound_handle);
+                    }
                     (api.close)(tls_handle);
                 }
                 return Err(format!("WinDivertOpen (DNS) failed (code {})", err));
@@ -327,12 +457,13 @@ impl WinDivertEngine {
         let dns_send_guard = Arc::new(Mutex::new(dns_handle));
         let mut threads = Vec::new();
 
-        // Thread 1: TLS ClientHello + HTTP:80 Desync + QUIC Fast Failover
+        // Thread 1: TLS ClientHello + HTTP:80 Desync
         {
             let stop_flag = stopping.clone();
             let cfg_clone = cfg.clone();
             let stats_clone = stats.clone();
             let tls_guard_clone = tls_send_guard.clone();
+            let flow_clone = flow_table.clone();
             let rt_clone = rt.clone();
             let jh = thread::spawn(move || {
                 run_tls_quic_loop(
@@ -343,8 +474,19 @@ impl WinDivertEngine {
                     cfg_clone,
                     engine_cfg,
                     stats_clone,
+                    flow_clone,
                     rt_clone,
                 );
+            });
+            threads.push(jh);
+        }
+
+        // Thread 1b: Inbound TCP:443 ACK adjustment for TlsRecordFrag flows
+        if inbound_handle != 0 {
+            let stop_flag = stopping.clone();
+            let flow_clone = flow_table.clone();
+            let jh = thread::spawn(move || {
+                run_inbound_ack_loop(api, inbound_handle, stop_flag, flow_clone);
             });
             threads.push(jh);
         }
@@ -376,6 +518,7 @@ impl WinDivertEngine {
             stopping,
             tls_send_guard,
             dns_send_guard,
+            inbound_handle,
             quic_drop_handle,
             threads,
             stats,
@@ -407,6 +550,13 @@ impl WinDivertEngine {
                     (api.shutdown)(dns_h, WINDIVERT_SHUTDOWN_BOTH);
                 }
             }
+            let in_h = self.inbound_handle;
+            self.inbound_handle = 0;
+            if in_h != 0 {
+                unsafe {
+                    (api.shutdown)(in_h, WINDIVERT_SHUTDOWN_BOTH);
+                }
+            }
             let quic_h = self.quic_drop_handle;
             self.quic_drop_handle = 0;
             if quic_h != 0 {
@@ -425,6 +575,11 @@ impl WinDivertEngine {
             if dns_h != 0 {
                 unsafe {
                     (api.close)(dns_h);
+                }
+            }
+            if in_h != 0 {
+                unsafe {
+                    (api.close)(in_h);
                 }
             }
             if quic_h != 0 {
@@ -686,6 +841,50 @@ impl PendingClientHelloTable {
     }
 }
 
+fn run_inbound_ack_loop(
+    api: &'static WinDivertApi,
+    handle: isize,
+    stopping: Arc<AtomicBool>,
+    flow_table: Arc<FlowSeqTable>,
+) {
+    let mut buf = vec![0u8; MAX_PACKET_SIZE];
+    let mut addr = WinDivertAddress::default();
+    let mut recv_len: u32 = 0;
+
+    while !stopping.load(Ordering::SeqCst) {
+        let ok = unsafe {
+            (api.recv)(
+                handle,
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len() as u32,
+                &mut recv_len,
+                &mut addr,
+            )
+        };
+        if ok == 0 {
+            if stopping.load(Ordering::SeqCst) {
+                break;
+            }
+            continue;
+        }
+        let len = recv_len as usize;
+        if len == 0 || len > buf.len() {
+            continue;
+        }
+        let pkt = &mut buf[..len];
+        if let Some(tcp) = packet::parse_tcp_packet(pkt) {
+            let key = FlowSeqTable::key_inbound(pkt, &tcp);
+            if let Some(delta) = flow_table.get_and_touch(key) {
+                packet::adjust_tcp_ack(pkt, &tcp, -delta);
+                send_packet_with_checksum(api, handle, pkt, &addr);
+                continue;
+            }
+        }
+        send_raw_passthrough(api, handle, pkt, &addr);
+    }
+    add_log("WinDivert inbound ACK worker stopped.");
+}
+
 fn run_tls_quic_loop(
     api: &'static WinDivertApi,
     handle: isize,
@@ -694,6 +893,7 @@ fn run_tls_quic_loop(
     cfg: AppConfig,
     engine_cfg: EngineConfig,
     stats: EngineStats,
+    flow_table: Arc<FlowSeqTable>,
     rt: TokioHandle,
 ) {
     let mut buf = vec![0u8; MAX_PACKET_SIZE];
@@ -782,6 +982,16 @@ fn run_tls_quic_loop(
         if is_doh_dest {
             send_raw_passthrough(api, handle, pkt, &addr);
             continue;
+        }
+
+        // Fast-path: adjust outbound TCP sequence number for flows fragmented by TlsRecordFrag
+        if engine_cfg.desync_mode == DesyncMode::TlsRecordFrag {
+            let flow_key = FlowSeqTable::key_outbound(&tcp);
+            if let Some(delta) = flow_table.get_and_touch(flow_key) {
+                packet::adjust_tcp_seq(pkt, &tcp, delta);
+                send_packet_with_checksum(api, handle, pkt, &addr);
+                continue;
+            }
         }
 
         if !tls::is_client_hello(payload) {
@@ -879,7 +1089,8 @@ fn run_tls_quic_loop(
             DesyncMode::FakeDisorder
             | DesyncMode::SniSplit
             | DesyncMode::Disorder
-            | DesyncMode::FakeSplit => {
+            | DesyncMode::FakeSplit
+            | DesyncMode::TlsRecordFrag => {
                 sni_cut.unwrap_or_else(|| engine_cfg.split_pos.min(payload.len().saturating_sub(1)))
             }
         };
@@ -935,6 +1146,18 @@ fn run_tls_quic_loop(
             DesyncMode::Disorder => {
                 if let Some(mut segs) = packet::split_tcp_packet_multi(pkt, cuts) {
                     for seg in segs.iter_mut().rev() {
+                        send_packet_with_checksum(api, handle, seg, &addr);
+                    }
+                    handled = true;
+                }
+            }
+            DesyncMode::TlsRecordFrag => {
+                if let Some((mut segs, delta)) =
+                    packet::build_tls_record_frag_packets(pkt, sni_cut)
+                {
+                    let flow_key = FlowSeqTable::key_outbound(&tcp);
+                    flow_table.insert(flow_key, delta);
+                    for seg in &mut segs {
                         send_packet_with_checksum(api, handle, seg, &addr);
                     }
                     handled = true;
