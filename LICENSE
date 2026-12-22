@@ -1,3 +1,21 @@
+overt
+Copyright (C) 2026 Knoblab
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+Additional Permission under GNU AGPL version 3 section 7:
+If you modify this Program, or any covered work, by linking or combining it
+with Microsoft Edge WebView2 Loader (WebView2Loader.dll, distributed under
+the Microsoft WebView2 SDK Redistributable License Terms) or standard
+Windows system libraries, the licensors of this Program grant you
+additional permission to convey the resulting work. Bundled fonts (IBM Plex
+Sans / IBM Plex Sans KR) remain governed by the SIL Open Font License 1.1
+(see THIRD_PARTY_NOTICES.md).
+
+===========================================================================
                     GNU AFFERO GENERAL PUBLIC LICENSE
                        Version 3, 19 November 2007
 
@@ -633,8 +651,8 @@ the "copyright" line and a pointer to where the full notice is found.
     Copyright (C) <year>  <name of author>
 
     This program is free software: you can redistribute it and/or modify
-    it under the terms of the GNU Affero General Public License as published
-    by the Free Software Foundation, either version 3 of the License, or
+    it under the terms of the GNU Affero General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
 
     This program is distributed in the hope that it will be useful,

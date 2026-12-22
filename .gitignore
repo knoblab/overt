@@ -1,0 +1,21 @@
+# Rust
+target/
+**/*.rs.bk
+*.log
+*.exe
+
+# Node & Frontend
+ui/node_modules/
+ui/dist/
+
+# Benchmarks
+bench_results/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.tmp
+.env*
+!.env.example
